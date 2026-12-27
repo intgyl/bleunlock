@@ -10,8 +10,9 @@ struct ScannerConfig {
     var activeInterval: TimeInterval = 2.0
     var fallbackTimeout: TimeInterval = 10.0
     var tickInterval: TimeInterval = 2.0
-    var connectTimeout: TimeInterval = 15.0
-    var reconnectCooldown: TimeInterval = 15.0
+    var fastReconnectDelay: TimeInterval = 0.5
+    var healthyLinkDuration: TimeInterval = 10.0
+    var staleConnectRefreshSec: TimeInterval = 15.0
 }
 
 func printUsage() {
@@ -137,13 +138,17 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var singleShotTimer: Timer?
     private var tickTimer: Timer?
     private var activePollTimer: Timer?
-    private var connectionTimer: Timer?
+    private var reconnectTimer: Timer?
 
     private var inActiveMode = false
+    private var connectedAt: Date?
+    private var connectingStartedAt: Date?
     private var lastActiveReadAt: Date = .distantPast
     private var lastPassiveEmitAt: Date = .distantPast
-    private var connectCooldownUntil: Date = .distantPast
+    private var rapidDisconnectCount = 0
     private var isShuttingDown = false
+    private var isSystemSleeping = false
+    private var ignoreNextDisconnectCallback = false
     private var sigIntSource: DispatchSourceSignal?
     private var sigTermSource: DispatchSourceSignal?
 
@@ -244,6 +249,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func startPassiveScan() {
+        guard !isSystemSleeping else { return }
         guard let central = centralManager, central.state == .poweredOn else { return }
         guard !central.isScanning else { return }
         central.scanForPeripherals(
@@ -252,21 +258,29 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         )
     }
 
-    private func teardownActiveConnection(cancelLink: Bool, cooldown: Bool, modeReason: String?) {
+    private func nextReconnectDelay(healthyDisconnect: Bool) -> TimeInterval {
+        if healthyDisconnect {
+            rapidDisconnectCount = 0
+            return config.fastReconnectDelay
+        }
+        rapidDisconnectCount = min(rapidDisconnectCount + 1, 6)
+        return min(60.0, pow(2.0, Double(rapidDisconnectCount)))
+    }
+
+    private func teardownActiveConnection(cancelLink: Bool, modeReason: String?) {
         let wasActive = inActiveMode
         activePollTimer?.invalidate()
         activePollTimer = nil
-        connectionTimer?.invalidate()
-        connectionTimer = nil
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
         inActiveMode = false
+        connectedAt = nil
+        connectingStartedAt = nil
         lastPassiveEmitAt = .distantPast
-
-        if cooldown {
-            connectCooldownUntil = Date().addingTimeInterval(config.reconnectCooldown)
-        }
 
         if cancelLink, let central = centralManager, let peripheral = monitoredPeripheral {
             if peripheral.state == .connected || peripheral.state == .connecting {
+                ignoreNextDisconnectCallback = true
                 central.cancelPeripheralConnection(peripheral)
             }
         }
@@ -276,25 +290,46 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         }
     }
 
-    private func attemptActiveConnect(_ peripheral: CBPeripheral) {
-        guard config.streamMode, !config.passiveOnly else { return }
+    // Direct CoreBluetooth connect() registers the known peripheral in the hardware Filter Accept List,
+    // enabling sub-second recovery after peer-initiated idle disconnects even when background passive scans miss sparse ads.
+    private func initiateDirectConnect(_ peripheral: CBPeripheral) {
+        guard config.streamMode, !config.passiveOnly, !isSystemSleeping else { return }
         guard let central = centralManager, central.state == .poweredOn else { return }
         guard peripheral.state == .disconnected else { return }
-        guard Date() >= connectCooldownUntil else { return }
-        guard connectionTimer == nil else { return }
 
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
         monitoredPeripheral = peripheral
         peripheral.delegate = self
+        connectingStartedAt = Date()
         central.connect(peripheral, options: nil)
+    }
 
-        connectionTimer = scheduleTimer(interval: config.connectTimeout, repeats: false) { [weak self] in
+    private func scheduleDirectReconnect(_ peripheral: CBPeripheral, delay: TimeInterval) {
+        guard config.streamMode, !config.passiveOnly, !isSystemSleeping else { return }
+        guard centralManager?.state == .poweredOn else { return }
+
+        monitoredPeripheral = peripheral
+        reconnectTimer?.invalidate()
+        reconnectTimer = scheduleTimer(interval: delay, repeats: false) { [weak self] in
             guard let self else { return }
-            self.connectionTimer = nil
-            if let central = self.centralManager, let current = self.monitoredPeripheral, current.state == .connecting {
-                central.cancelPeripheralConnection(current)
-                self.connectCooldownUntil = Date().addingTimeInterval(self.config.reconnectCooldown)
-                self.startPassiveScan()
-            }
+            self.reconnectTimer = nil
+            guard let current = self.monitoredPeripheral else { return }
+            self.initiateDirectConnect(current)
+        }
+    }
+
+    private func retrieveAndConnectKnownPeripheral() {
+        guard config.streamMode, !config.passiveOnly, !isSystemSleeping else { return }
+        guard let central = centralManager, central.state == .poweredOn else { return }
+
+        if let existing = monitoredPeripheral, existing.identifier == config.targetUUID {
+            initiateDirectConnect(existing)
+            return
+        }
+        if let retrieved = central.retrievePeripherals(withIdentifiers: [config.targetUUID]).first {
+            monitoredPeripheral = retrieved
+            initiateDirectConnect(retrieved)
         }
     }
 
@@ -304,22 +339,26 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         activePollTimer = scheduleTimer(interval: config.activeInterval, repeats: true) { [weak self] in
             guard let self else { return }
             guard let current = self.monitoredPeripheral, current.identifier == peripheral.identifier else {
-                self.teardownActiveConnection(cancelLink: false, cooldown: true, modeReason: "peripheral_changed")
+                self.teardownActiveConnection(cancelLink: false, modeReason: "peripheral_changed")
                 self.startPassiveScan()
                 return
             }
 
             if Date().timeIntervalSince(self.lastActiveReadAt) > self.config.fallbackTimeout {
-                self.teardownActiveConnection(cancelLink: true, cooldown: true, modeReason: "fallback_timeout")
+                let delay = self.nextReconnectDelay(healthyDisconnect: false)
+                self.teardownActiveConnection(cancelLink: true, modeReason: "fallback_timeout")
                 self.startPassiveScan()
+                self.scheduleDirectReconnect(current, delay: delay)
                 return
             }
 
             if current.state == .connected {
                 current.readRSSI()
             } else {
-                self.teardownActiveConnection(cancelLink: false, cooldown: true, modeReason: "link_lost")
+                let delay = self.nextReconnectDelay(healthyDisconnect: false)
+                self.teardownActiveConnection(cancelLink: false, modeReason: "link_lost")
                 self.startPassiveScan()
+                self.scheduleDirectReconnect(current, delay: delay)
             }
         }
     }
@@ -331,7 +370,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         singleShotTimer?.invalidate()
         tickTimer?.invalidate()
         activePollTimer?.invalidate()
-        connectionTimer?.invalidate()
+        reconnectTimer?.invalidate()
         sigIntSource?.cancel()
         sigTermSource?.cancel()
 
@@ -352,19 +391,23 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     @objc private func handleSystemSleep() {
+        isSystemSleeping = true
         emitEvent("SYSTEM_SLEEP")
-        teardownActiveConnection(cancelLink: true, cooldown: false, modeReason: "system_sleep")
+        teardownActiveConnection(cancelLink: true, modeReason: "system_sleep")
         if let central = centralManager, central.state == .poweredOn, central.isScanning {
             central.stopScan()
         }
     }
 
     @objc private func handleSystemWake() {
-        emitEvent("SYSTEM_WAKE")
-        connectCooldownUntil = .distantPast
+        isSystemSleeping = false
+        ignoreNextDisconnectCallback = false
+        rapidDisconnectCount = 0
         lastPassiveEmitAt = .distantPast
+        emitEvent("SYSTEM_WAKE")
         if centralManager?.state == .poweredOn {
             startPassiveScan()
+            retrieveAndConnectKnownPeripheral()
         }
     }
 
@@ -382,9 +425,12 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         switch central.state {
         case .poweredOn:
             if config.streamMode {
+                ignoreNextDisconnectCallback = false
+                rapidDisconnectCount = 0
                 emitEvent("BT_ON")
                 emitEvent("READY", config.passiveOnly ? "passive" : "active")
                 startPassiveScan()
+                retrieveAndConnectKnownPeripheral()
             } else {
                 startPassiveScan()
                 singleShotTimer?.invalidate()
@@ -395,7 +441,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             }
         case .poweredOff:
             if config.streamMode {
-                teardownActiveConnection(cancelLink: false, cooldown: false, modeReason: "bt_off")
+                teardownActiveConnection(cancelLink: false, modeReason: "bt_off")
                 monitoredPeripheral = nil
                 emitEvent("BT_OFF")
             } else {
@@ -412,7 +458,7 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
             shutdown(exitCode: 1)
         case .resetting:
             if config.streamMode {
-                teardownActiveConnection(cancelLink: false, cooldown: false, modeReason: "bt_resetting")
+                teardownActiveConnection(cancelLink: false, modeReason: "bt_resetting")
                 monitoredPeripheral = nil
                 emitEvent("BT_OFF")
             }
@@ -447,15 +493,30 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
                 lastPassiveEmitAt = now
                 emitEvent("RSSI", "\(rssiValue) passive")
             }
-            attemptActiveConnect(peripheral)
+
+            if !config.passiveOnly {
+                if peripheral.state == .disconnected && reconnectTimer == nil {
+                    initiateDirectConnect(peripheral)
+                } else if peripheral.state == .connecting,
+                          let started = connectingStartedAt,
+                          now.timeIntervalSince(started) >= config.staleConnectRefreshSec {
+                    // Refresh a stale pending connect attempt so bluetoothd re-engages fast connection scan.
+                    ignoreNextDisconnectCallback = true
+                    central.cancelPeripheralConnection(peripheral)
+                    connectingStartedAt = nil
+                    scheduleDirectReconnect(peripheral, delay: config.fastReconnectDelay)
+                }
+            }
         }
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard config.streamMode, peripheral.identifier == config.targetUUID else { return }
-        connectionTimer?.invalidate()
-        connectionTimer = nil
-        connectCooldownUntil = .distantPast
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        ignoreNextDisconnectCallback = false
+        connectingStartedAt = nil
+        connectedAt = Date()
 
         monitoredPeripheral = peripheral
         peripheral.delegate = self
@@ -467,14 +528,29 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard config.streamMode, peripheral.identifier == config.targetUUID else { return }
-        teardownActiveConnection(cancelLink: false, cooldown: true, modeReason: "connect_failed")
+        guard !isSystemSleeping else { return }
+        if ignoreNextDisconnectCallback {
+            ignoreNextDisconnectCallback = false
+            return
+        }
+        let delay = nextReconnectDelay(healthyDisconnect: false)
+        teardownActiveConnection(cancelLink: false, modeReason: "connect_failed")
         startPassiveScan()
+        scheduleDirectReconnect(peripheral, delay: delay)
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard config.streamMode, peripheral.identifier == config.targetUUID else { return }
-        teardownActiveConnection(cancelLink: false, cooldown: true, modeReason: "disconnected")
+        guard !isSystemSleeping else { return }
+        if ignoreNextDisconnectCallback {
+            ignoreNextDisconnectCallback = false
+            return
+        }
+        let wasHealthy = connectedAt.map { Date().timeIntervalSince($0) >= config.healthyLinkDuration } ?? false
+        let delay = nextReconnectDelay(healthyDisconnect: wasHealthy)
+        teardownActiveConnection(cancelLink: false, modeReason: "disconnected")
         startPassiveScan()
+        scheduleDirectReconnect(peripheral, delay: delay)
     }
 
     // MARK: - CBPeripheralDelegate
@@ -483,8 +559,10 @@ final class BLEScanner: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         guard config.streamMode, peripheral.identifier == config.targetUUID else { return }
         if error != nil {
             if peripheral.state != .connected {
-                teardownActiveConnection(cancelLink: false, cooldown: true, modeReason: "read_error")
+                let delay = nextReconnectDelay(healthyDisconnect: false)
+                teardownActiveConnection(cancelLink: false, modeReason: "read_error")
                 startPassiveScan()
+                scheduleDirectReconnect(peripheral, delay: delay)
             }
             return
         }
